@@ -6,6 +6,7 @@ content, credentials, and session identifiers do not belong in this database.
 
 import asyncio
 import json
+import math
 import os
 import sqlite3
 import time
@@ -189,6 +190,59 @@ class StatisticsStore:
         self._connection.commit()
         return {"requests": requests, "attempts": attempts}
 
+    def journal(self, *, period_seconds, until, snapshot, offset=0, limit=25,
+                order="recent", result="all", client=None, model=None, kind=None,
+                status=None, reason=None):
+        """Page completed requests and fetch only their associated backend attempts."""
+        self._require_started()
+        clauses = ["started_at <= ?", "rowid <= ?"]
+        params = [until, snapshot]
+        if period_seconds is not None:
+            clauses.append("started_at >= ?")
+            params.append(until - period_seconds)
+        # Older versions recorded only 'rejected' on failed model resolution.
+        cause = """CASE WHEN outcome = 'rejected' AND status = 404
+                    AND kind IN ('chat', 'embedding') AND attempt_count = 0
+                    AND error = 'rejected' THEN 'unknown-model'
+                    ELSE COALESCE(error, outcome) END"""
+        target = "COALESCE(NULLIF(resolved_model, ''), requested_model)"
+        for field, value in (("client", client), (target, model), ("kind", kind),
+                             ("status", status), (cause, reason)):
+            if value is not None:
+                clauses.append(f"{field} = ?")
+                params.append(value)
+        success = "COALESCE(status BETWEEN 200 AND 399, 0)"
+        if result == "errors":
+            clauses.append(f"NOT {success}")
+        elif result == "success":
+            clauses.append(success)
+        where = " AND ".join(clauses)
+        total = self._scalar(f"SELECT COUNT(*) FROM requests WHERE {where}", params)
+        groups = [dict(row) for row in self._connection.execute(f"""
+            SELECT client, kind, {target} AS model, status, {cause} AS reason,
+                   COUNT(*) AS count, MAX(started_at) AS latest
+            FROM requests WHERE {where} AND NOT {success}
+            GROUP BY 1, 2, 3, 4, 5 ORDER BY count DESC, latest DESC LIMIT 5
+        """, params)]
+        sort = "started_at DESC, rowid DESC"
+        if order == "slow":
+            sort = "duration_ms DESC, " + sort
+        fields = ", ".join(field for field in _REQUEST_COLUMNS if field != "host")
+        rows = [dict(row, attempts=[]) for row in self._connection.execute(f"""
+            SELECT {fields}, {cause} AS reason FROM requests
+            WHERE {where} ORDER BY {sort} LIMIT ? OFFSET ?
+        """, [*params, limit, offset])]
+        by_id = {row["request_id"]: row for row in rows}
+        if by_id:
+            marks = ", ".join("?" for _ in by_id)
+            for attempt in self._connection.execute(f"""
+                SELECT {", ".join(_ATTEMPT_COLUMNS)} FROM backend_attempts
+                WHERE request_id IN ({marks}) ORDER BY attempt_no
+            """, list(by_id)):
+                by_id[attempt["request_id"]]["attempts"].append(dict(attempt))
+        return {"total": total, "offset": offset, "limit": limit,
+                "requests": rows, "error_groups": groups}
+
     def overview(self, *, period_seconds, bucket_seconds, now_timestamp=None):
         """Build the control-panel aggregate payload from retained metadata."""
         self._require_started()
@@ -198,6 +252,7 @@ class StatisticsStore:
             cutoff = first if first is not None else now_timestamp
         else:
             cutoff = now_timestamp - float(period_seconds)
+        bucket_seconds = max(bucket_seconds, math.ceil((now_timestamp - cutoff) / 1000))
         request_rows = [dict(row) for row in self._connection.execute(
             "SELECT * FROM requests WHERE started_at >= ? ORDER BY started_at", (cutoff,)
         )]
@@ -205,6 +260,8 @@ class StatisticsStore:
             "SELECT * FROM backend_attempts WHERE started_at >= ? ORDER BY started_at", (cutoff,)
         )]
 
+        for row in request_rows:
+            row["model"] = row["resolved_model"] or row["requested_model"]
         durations = [row["duration_ms"] for row in request_rows]
         successful = sum(1 for row in request_rows if _is_success(row.get("status")))
         usage_rows = [row for row in request_rows if row.get("usage_available")]
@@ -246,12 +303,13 @@ class StatisticsStore:
         return {
             "enabled": self.enabled,
             "retention_days": self.retention_days,
+            "snapshot": self._scalar("SELECT COALESCE(MAX(rowid), 0) FROM requests"),
             "range": {"from": cutoff, "to": now_timestamp, "bucket_seconds": bucket_seconds},
             "summary": summary,
             "series": _time_series(request_rows, cutoff, now_timestamp, bucket_seconds),
             "breakdown": {
                 "kind": _group_rows(request_rows, "kind", traffic="client"),
-                "model": _group_rows(request_rows, "resolved_model", traffic="client"),
+                "model": _group_rows(request_rows, "model", traffic="client"),
                 "runtime": _group_rows(request_rows, "runtime", traffic="client"),
                 "route": _group_rows(request_rows, "route", traffic="client"),
                 "client": _group_rows(request_rows, "client", traffic="client"),
@@ -402,7 +460,11 @@ def error_label(error):
     if error is None:
         return None
     if isinstance(error, str):
-        return error if error in {"client-disconnect", "rejected", "all-backends-failed"} else "error"
+        return error if error in {
+            "client-disconnect", "request-cancelled", "rejected", "all-backends-failed",
+            "invalid-json-shape", "invalid-model", "unknown-model", "ambiguous-model",
+            "runtime-not-loaded", "missing-port", "runtime-not-found",
+        } else "error"
     return type(error).__name__
 
 
@@ -633,7 +695,7 @@ def _group_rows(rows, field, *, traffic):
 
 def _time_series(rows, cutoff, now_timestamp, bucket_seconds):
     bucket_seconds = max(int(bucket_seconds), 1)
-    bucket_count = max(1, int((now_timestamp - cutoff) / bucket_seconds) + 1)
+    bucket_count = max(1, math.ceil((now_timestamp - cutoff) / bucket_seconds))
     bucket_count = min(bucket_count, 1000)
     series = [{
         "timestamp": cutoff + index * bucket_seconds,

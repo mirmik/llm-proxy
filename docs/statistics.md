@@ -37,3 +37,27 @@ explicitly enabled.
 
 No pricing, tariff, or monetary estimates are collected: the service and its
 models are locally hosted.
+
+## Request history
+
+The overview lists completed requests by start time in the browser's local
+time zone. Select a request to see its requested and resolved model, timing,
+token counts, payload sizes and ordered backend attempts. The model filter
+uses the resolved name when available and falls back to the requested name
+for unresolved requests. Select a request or error count in Clients or Models
+to filter the journal. Slowest first sorts the entire filtered period.
+
+The five most frequent error groups show the client, request kind, model,
+status, reason, count and last occurrence. Select a group for the individual
+requests. For example, a rejected chat or embedding request with HTTP 404
+and zero attempts indicates an unknown model, including older records labeled
+only `rejected`. A failed backend attempt followed by successful failover
+does not count as a client error. Historical records cannot recover arbitrary
+error messages or request bodies.
+
+The authenticated control endpoint `GET /v1/control/statistics/requests`
+accepts `period` (1h, 24h, 7d, 30d or all), `result` (all, success or errors),
+`order` (recent or slow), exact `client`, `kind`, `model`, `status` and `reason`
+filters, `offset` and `limit` (default 25, maximum 100). Pass the overview's
+`range.to` as `until` and its `snapshot` as `snapshot` to keep new completions
+from shifting pages. Refresh the overview to include new requests.

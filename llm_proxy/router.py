@@ -18,7 +18,7 @@ from llm_proxy.config import (
     save_config_file,
 )
 from llm_proxy.oplog import elapsed_ms, log_event, now
-from llm_proxy.statistics import RequestTrace, SSEUsageParser, apply_usage
+from llm_proxy.statistics import RequestTrace, SSEUsageParser, apply_usage, unix_time
 from llm_proxy.stt_protocol import forward_initial_prompt_headers
 
 _SESSION_BODY_KEYS = (
@@ -297,6 +297,7 @@ def create_control_app(runtime_manager, slot_manager, auth_manager=None, route_m
     app.router.add_get("/v1/control/runtimes/{name}/logs", handle_runtime_logs)
     app.router.add_get("/v1/control/state", handle_control_state)
     app.router.add_get("/v1/control/statistics", handle_statistics)
+    app.router.add_get("/v1/control/statistics/requests", handle_statistics_requests)
     app.router.add_delete("/v1/control/statistics", handle_statistics_clear)
     app.router.add_post("/v1/control/kv-cache/cleanup", handle_kv_cache_cleanup)
     app.router.add_post("/v1/control/models/{name}/load", handle_load)
@@ -444,7 +445,8 @@ async def handle_embeddings(request):
             status=err.status,
             ms=elapsed_ms(request_started),
         )
-        return _finish_trace(trace, err, outcome="rejected", error="rejected")
+        reason = "unknown-model" if err.status == 404 else "ambiguous-model"
+        return _finish_trace(trace, err, outcome="rejected", error=reason)
     if trace is not None:
         trace.runtime = runtime_name
         trace.resolved_model = runtime_name
@@ -474,7 +476,7 @@ async def handle_embeddings(request):
                 },
                 status=503,
             )
-            return _finish_trace(trace, response, outcome="rejected", error="rejected")
+            return _finish_trace(trace, response, outcome="rejected", error="runtime-not-loaded")
 
     port = rm.get_port(runtime_name)
     if not port:
@@ -482,7 +484,7 @@ async def handle_embeddings(request):
             {"error": f"Embedding runtime '{runtime_name}' is running but has no bound port."},
             status=503,
         )
-        return _finish_trace(trace, response, outcome="rejected", error="rejected")
+        return _finish_trace(trace, response, outcome="rejected", error="missing-port")
 
     backend_url = f"http://127.0.0.1:{port}/v1/embeddings"
     log_event(
@@ -552,7 +554,8 @@ async def handle_chat(request):
     model_name, err = _resolve_model(rm, model_name, route_manager=route_manager)
     if err:
         log_event("request rejected", kind="chat", host=host, model=model_name, ms=elapsed_ms(request_started))
-        return _finish_trace(trace, err, outcome="rejected", error="rejected")
+        reason = "unknown-model" if err.status == 404 else "ambiguous-model"
+        return _finish_trace(trace, err, outcome="rejected", error=reason)
     if trace is not None:
         trace.resolved_model = model_name
 
@@ -594,7 +597,7 @@ async def handle_chat(request):
                 {"error": f"Model '{model_name}' is not loaded. Load it explicitly via control API or web UI, or enable on_demand."},
                 status=503,
             )
-            return _finish_trace(trace, response, outcome="rejected", error="rejected")
+            return _finish_trace(trace, response, outcome="rejected", error="runtime-not-loaded")
 
     port = rm.get_port(model_name)
     if not port:
@@ -603,7 +606,7 @@ async def handle_chat(request):
             {"error": f"Model '{model_name}' is marked running but has no bound port."},
             status=503,
         )
-        return _finish_trace(trace, response, outcome="rejected", error="rejected")
+        return _finish_trace(trace, response, outcome="rejected", error="missing-port")
 
     slot_id = await _acquire_slot(rm, sm, model_name, session_id, port)
     _strip_local_session_markers(body)
@@ -1334,7 +1337,8 @@ async def handle_stt_proxy(request):
 
     runtime_name, err = _resolve_stt_runtime(rm, requested=requested_runtime)
     if err:
-        return _finish_trace(trace, err, outcome="rejected", error="rejected")
+        reason = "runtime-not-found" if err.status == 404 else "rejected"
+        return _finish_trace(trace, err, outcome="rejected", error=reason)
     if trace is not None:
         trace.runtime = runtime_name
         trace.resolved_model = runtime_name
@@ -1359,7 +1363,7 @@ async def handle_stt_proxy(request):
                 {"error": f"STT runtime '{runtime_name}' is not loaded. Start it explicitly via control API or web UI, or enable on_demand."},
                 status=503,
             )
-            return _finish_trace(trace, response, outcome="rejected", error="rejected")
+            return _finish_trace(trace, response, outcome="rejected", error="runtime-not-loaded")
     port = rm.get_port(runtime_name)
     if not port:
         log_event("request rejected", kind="stt", host=host, runtime=runtime_name, status=503, reason="missing-port", ms=elapsed_ms(request_started))
@@ -1367,7 +1371,7 @@ async def handle_stt_proxy(request):
             {"error": f"STT runtime '{runtime_name}' is marked running but has no bound port."},
             status=503,
         )
-        return _finish_trace(trace, response, outcome="rejected", error="rejected")
+        return _finish_trace(trace, response, outcome="rejected", error="missing-port")
 
     backend_url = f"http://127.0.0.1:{port}/stt"
     headers = {}
@@ -1569,7 +1573,8 @@ async def handle_tts_proxy(request):
 
     runtime_name, err = _resolve_tts_runtime(rm, requested)
     if err is not None:
-        return _finish_trace(trace, err, outcome="rejected", error="rejected")
+        reason = "runtime-not-found" if err.status == 404 else "rejected"
+        return _finish_trace(trace, err, outcome="rejected", error=reason)
     if trace is not None:
         trace.runtime = runtime_name
         trace.resolved_model = runtime_name
@@ -1594,7 +1599,7 @@ async def handle_tts_proxy(request):
                 {"error": f"TTS runtime '{runtime_name}' is not loaded. Start it explicitly via control API or web UI, or enable on_demand."},
                 status=503,
             )
-            return _finish_trace(trace, response, outcome="rejected", error="rejected")
+            return _finish_trace(trace, response, outcome="rejected", error="runtime-not-loaded")
     port = rm.get_port(runtime_name)
     if not port:
         log_event("request rejected", kind="tts", host=host, runtime=runtime_name, status=503, reason="missing-port", ms=elapsed_ms(request_started))
@@ -1602,7 +1607,7 @@ async def handle_tts_proxy(request):
             {"error": f"TTS runtime '{runtime_name}' is marked running but has no bound port."},
             status=503,
         )
-        return _finish_trace(trace, response, outcome="rejected", error="rejected")
+        return _finish_trace(trace, response, outcome="rejected", error="missing-port")
 
     backend_url = f"http://127.0.0.1:{port}/tts/generate"
     log_event("request forward", kind="tts", host=host, runtime=runtime_name, backend=_backend_label(backend_url))
@@ -1944,6 +1949,40 @@ async def handle_statistics(request):
     payload = store.overview(period_seconds=period_seconds, bucket_seconds=bucket_seconds)
     payload["period"] = period
     return web.json_response(payload)
+
+
+async def handle_statistics_requests(request):
+    """GET /v1/control/statistics/requests — filtered history for one overview."""
+    _require_control_auth(request)
+    query = request.query
+    period = query.get("period", "24h")
+    order = query.get("order", "recent")
+    result = query.get("result", "all")
+    if (period not in _STATISTICS_PERIODS or order not in ("recent", "slow")
+            or result not in ("all", "errors", "success")):
+        return web.json_response({"error": "Invalid period, order or result"}, status=400)
+    try:
+        limit = int(query.get("limit", 25))
+        offset = int(query.get("offset", 0))
+        until = float(query.get("until", unix_time()))
+        snapshot = int(query.get("snapshot", 2**63 - 1))
+        status = int(query["status"]) if "status" in query else None
+        if not (1 <= limit <= 100 and 0 <= offset < 2**63 and 0 <= snapshot < 2**63
+                and math.isfinite(until) and (status is None or 0 <= status <= 599)):
+            raise ValueError
+    except ValueError:
+        return web.json_response({"error": "Invalid journal parameters"}, status=400)
+    store = request.app.get("statistics")
+    if store is None or not store.enabled:
+        return web.json_response({"total": 0, "offset": offset, "limit": limit,
+                                  "requests": [], "error_groups": []})
+    await store.flush()
+    return web.json_response(store.journal(
+        period_seconds=_STATISTICS_PERIODS[period][0], until=until, snapshot=snapshot,
+        limit=limit, offset=offset, order=order, result=result, status=status,
+        client=query.get("client"), kind=query.get("kind"), model=query.get("model"),
+        reason=query.get("reason"),
+    ))
 
 
 async def handle_statistics_clear(request):

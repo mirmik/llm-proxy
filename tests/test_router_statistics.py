@@ -599,12 +599,65 @@ class RouterStatisticsTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
 
         self.assertEqual(response.status, 200)
+        self.assertEqual(len(payload["series"]), 12)
+        self.assertEqual(payload["series"][-1]["requests"], 1)
         self.assertEqual(payload["summary"]["requests"], 1)
         self.assertEqual(payload["summary"]["attempts"], 2)
         self.assertEqual(payload["summary"]["failovers"], 1)
         self.assertEqual(payload["summary"]["total_tokens"], 8)
         self.assertEqual(payload["summary"]["tokens_per_second"], 10.0)
         self.assertEqual(len(payload["breakdown"]["backend"]), 2)
+
+        history = await (await control.get("/v1/control/statistics/requests?result=success")).json()
+        self.assertEqual(history["total"], 1)
+        self.assertEqual(history["error_groups"], [])
+        row = history["requests"][0]
+        self.assertEqual([a["status"] for a in row["attempts"]], [503, 200])
+        self.assertNotIn("host", row)
+
+    async def test_journal_groups_legacy_and_new_unknown_models(self):
+        proxy = await self.proxy(FakeRuntimeManager())
+        response = await proxy.post("/v1/chat/completions", json={
+            "model": "missing", "messages": [{"role": "user", "content": "private text"}],
+        })
+        self.assertEqual(response.status, 404)
+        await self.store.flush()
+        rejected = self.store.fetch_requests()[0]
+        self.assertEqual(rejected["error"], "unknown-model")
+        self.store.record_request(dict(rejected, request_id="legacy", error="rejected",
+                                       started_at=rejected["started_at"] - 1, duration_ms=9000))
+        self.store.record_request(dict(rejected, request_id="other", client="other", status=503,
+                                       error="runtime-not-loaded"))
+        self.store.record_request(dict(rejected, request_id="old",
+                                       started_at=rejected["started_at"] - 7200))
+        control = await self.control()
+        overview = await (await control.get("/v1/control/statistics?period=1h")).json()
+        self.assertEqual(overview["breakdown"]["model"][0]["name"], "missing")
+        self.store.record_request(dict(rejected, request_id="late"))
+        params = dict(period="1h", snapshot=overview["snapshot"], until=overview["range"]["to"],
+                      result="errors", client="client-a", kind="chat", model="missing", limit=1)
+        path = "/v1/control/statistics/requests"
+        data = await (await control.get(path, params=params)).json()
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(len(data["requests"]), 1)
+        self.assertEqual(data["requests"][0]["request_id"], rejected["request_id"])
+        self.assertEqual(data["requests"][0]["attempts"], [])
+        self.assertNotIn("private text", str(data))
+        self.assertEqual(len(data["error_groups"]), 1)
+        group = data["error_groups"][0]
+        self.assertEqual((group["status"], group["reason"], group["count"]), (404, "unknown-model", 2))
+        for page in ({"offset": 1}, {"order": "slow"}):
+            filtered = dict(params, status=404, reason="unknown-model", **page)
+            data = await (await control.get(path, params=filtered)).json()
+            self.assertEqual(data["requests"][0]["request_id"], "legacy")
+            self.assertEqual(data["requests"][0]["reason"], "unknown-model")
+
+    async def test_journal_validates_parameters(self):
+        control = await self.control()
+        for query in ("limit=101", "limit=0", "offset=-1", "until=nan", "snapshot=-1",
+                      "status=bad", "order=bad", "result=bad", "period=year"):
+            response = await control.get("/v1/control/statistics/requests?" + query)
+            self.assertEqual(response.status, 400, query)
 
     async def test_control_statistics_validates_period_and_can_clear(self):
         control = await self.control()
@@ -623,6 +676,8 @@ class RouterStatisticsTests(unittest.IsolatedAsyncioTestCase):
 
         response = await control.get("/v1/control/statistics")
 
+        self.assertEqual(response.status, 401)
+        response = await control.get("/v1/control/statistics/requests")
         self.assertEqual(response.status, 401)
 
 
